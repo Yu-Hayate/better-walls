@@ -46,11 +46,20 @@ namespace customCollision {
     let singles: Sprite[] = []
     let installed = false
     let frame = 0
+    let hits: number[][] = [] // [col, row] of the tiles found by the last findLimit
 
     function install() {
         if (installed) return
         installed = true
-        game.onUpdate(function () {
+        game.addScenePushHandler(registerUpdate)
+        registerUpdate()
+    }
+
+    // Same priority as physics and character animations. Handlers with equal priority run
+    // in the order they were added, so adding this one at load time gives:
+    // physics -> custom collisions -> character animations
+    function registerUpdate() {
+        game.currentScene().eventContext.registerFrameHandler(scene.PHYSICS_PRIORITY, function () {
             update()
         })
     }
@@ -68,7 +77,6 @@ namespace customCollision {
     //% wall.shadow=screen_image_picker
     //% weight=100
     export function setWallImage(tile: Image, wall: Image) {
-        install()
         for (const r of rules) {
             if (r.tile.equals(tile)) {
                 r.mask = wall
@@ -107,7 +115,6 @@ namespace customCollision {
     //% on.shadow=toggleOnOff on.defl=true
     //% weight=80
     export function enableForSprite(sprite: Sprite, on: boolean) {
-        install()
         if (on) {
             if (singles.indexOf(sprite) < 0) singles.push(sprite)
             sprite.data["ccs"] = false
@@ -126,7 +133,6 @@ namespace customCollision {
     //% kind.shadow=spritekind
     //% weight=70
     export function enableForKind(kind: number) {
-        install()
         if (kinds.indexOf(kind) < 0) kinds.push(kind)
     }
 
@@ -201,6 +207,7 @@ namespace customCollision {
         const tm: any = game.currentScene().tileMap
         const inc = dir == D_RIGHT || dir == D_DOWN
         let best = inc ? NONE : -NONE
+        hits = []
         if (!tm || x1 <= x0 || y1 <= y0) return best
 
         const T = tileSize()
@@ -229,14 +236,22 @@ namespace customCollision {
                         if (cx1 <= x0 || cx0 >= x1) continue
                         const kind = classify(mask.getPixel(sx, sy))
                         if (kind == NO_WALL) continue
+                        let edge = NONE
                         if (dir == D_RIGHT) {
-                            if ((kind == SOLID || kind == ONLY_LEFT) && cx0 >= prev - EPS && cx0 < best) best = cx0
+                            if ((kind == SOLID || kind == ONLY_LEFT) && cx0 >= prev - EPS) edge = cx0
                         } else if (dir == D_LEFT) {
-                            if ((kind == SOLID || kind == ONLY_RIGHT) && cx1 <= prev + EPS && cx1 > best) best = cx1
+                            if ((kind == SOLID || kind == ONLY_RIGHT) && cx1 <= prev + EPS) edge = cx1
                         } else if (dir == D_DOWN) {
-                            if ((kind == SOLID || kind == ONLY_TOP) && cy0 >= prev - EPS && cy0 < best) best = cy0
+                            if ((kind == SOLID || kind == ONLY_TOP) && cy0 >= prev - EPS) edge = cy0
                         } else {
-                            if ((kind == SOLID || kind == ONLY_BOTTOM) && cy1 <= prev + EPS && cy1 > best) best = cy1
+                            if ((kind == SOLID || kind == ONLY_BOTTOM) && cy1 <= prev + EPS) edge = cy1
+                        }
+                        if (edge == NONE) continue
+                        if (inc ? edge < best : edge > best) {
+                            best = edge
+                            hits = [[c, r]]
+                        } else if (edge == best) {
+                            hits.push([c, r])
                         }
                     }
                 }
@@ -265,6 +280,18 @@ namespace customCollision {
         }
     }
 
+    // same call the engine makes: drives "is hitting wall", "on hits wall" and tile hit events
+    function report(s: Sprite, direction: CollisionDirection, found: number[][]) {
+        const tm = game.currentScene().tileMap
+        const done: number[] = [] // once per tile type, like the engine
+        for (const h of found) {
+            const obstacle = tm.getObstacle(h[0], h[1])
+            if (done.indexOf(obstacle.tileIndex) >= 0) continue
+            done.push(obstacle.tileIndex)
+            s.registerObstacle(direction, obstacle, tm)
+        }
+    }
+
     function process(s: Sprite, T: number) {
         if (s.data["ccf"] == frame) return
         s.data["ccf"] = frame
@@ -274,6 +301,12 @@ namespace customCollision {
         const h = s.height
         let nx = s.left
         let ny = s.top
+        let hitX: number[][] = null
+        let hitY: number[][] = null
+        let dirX: CollisionDirection
+        let dirY: CollisionDirection
+
+        const bounce = !!(s.flags & sprites.Flag.BounceOnWall)
 
         if (!s.data["ccs"]) {
             s.data["ccs"] = true
@@ -287,13 +320,17 @@ namespace customCollision {
                     const lim = findLimit(D_RIGHT, px + w - EPS, py, nx + w, py + h, px + w)
                     if (has(lim)) {
                         nx = lim - w
-                        if (s.vx > 0) s.vx = 0
+                        if (s.vx > 0) s.vx = bounce ? -s.vx : 0
+                        hitX = hits
+                        dirX = CollisionDirection.Right
                     }
                 } else if (nx < px) {
                     const lim = findLimit(D_LEFT, nx, py, px + EPS, py + h, px)
                     if (has(lim)) {
                         nx = lim
-                        if (s.vx < 0) s.vx = 0
+                        if (s.vx < 0) s.vx = bounce ? -s.vx : 0
+                        hitX = hits
+                        dirX = CollisionDirection.Left
                     }
                 }
                 // ---- vertical, at the resolved x
@@ -301,13 +338,17 @@ namespace customCollision {
                     const lim = findLimit(D_DOWN, nx, py + h - EPS, nx + w, ny + h, py + h)
                     if (has(lim)) {
                         ny = lim - h
-                        if (s.vy > 0) s.vy = 0
+                        if (s.vy > 0) s.vy = bounce ? -s.vy : 0
+                        hitY = hits
+                        dirY = CollisionDirection.Bottom
                     }
                 } else if (ny < py) {
                     const lim = findLimit(D_UP, nx, ny, nx + w, py + EPS, py)
                     if (has(lim)) {
                         ny = lim
-                        if (s.vy < 0) s.vy = 0
+                        if (s.vy < 0) s.vy = bounce ? -s.vy : 0
+                        hitY = hits
+                        dirY = CollisionDirection.Top
                     }
                 }
                 s.left = nx
@@ -323,7 +364,15 @@ namespace customCollision {
         if (has(findLimit(D_DOWN, nx, ny + h, nx + w, ny + h + 1, ny + h))) m |= 8
         s.data["cch"] = m
 
+        // fire the built-in wall events last, so handlers can change velocity or position
+        if (hitX) report(s, dirX, hitX)
+        if (hitY) report(s, dirY, hitY)
+        if ((hitX || hitY) && (s.flags & sprites.Flag.DestroyOnWall)) s.destroy()
+
         s.data["ccx"] = s.left
         s.data["ccy"] = s.top
     }
+
+    // must stay at load time (and below the variables) so it is added before any animation
+    install()
 }
